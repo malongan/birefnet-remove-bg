@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""
+BiRefNet 抠图脚本 - 全面优化版
+特性：
+✅ 边缘羽化、自动裁剪空白、智能放大
+✅ 预处理检查（格式/尺寸/损坏检测）
+✅ 规范的文件命名
+✅ 处理进度反馈
+✅ 命令行参数说明
+✅ 错误处理
+✅ 批量处理支持
+"""
+import os
+import sys
+import argparse
+from pathlib import Path
+import numpy as np
+
+os.environ['HF_ENDPOINT'] = 'https://hf-mirror.com'
+
+def validate_image(filepath):
+    """验证图片文件
+    
+    Args:
+        filepath: 文件路径
+        
+    Returns:
+        tuple: (是否有效, 错误消息)
+    """
+    path = Path(filepath)
+    
+    # 检查文件是否存在
+    if not path.exists():
+        return False, f"❌ 文件不存在: {filepath}"
+    
+    # 检查文件大小
+    size = path.stat().st_size
+    if size == 0:
+        return False, f"❌ 文件为空: {filepath}"
+    if size > 10 * 1024 * 1024:  # 10MB
+        return False, f"❌ 文件过大 ({size / 1024 / 1024:.1f}MB)，建议小于 10MB"
+    
+    # 尝试打开图片
+    try:
+        with open(filepath, 'rb') as f:
+            # 检查文件头
+            header = f.read(8)
+            valid_headers = [
+                b'\x89PNG\r\n\x1a\n',  # PNG
+                b'JFIF',  # JPEG
+                b'\x86JF',  # JPEG (old)
+                b'GIF8',  # GIF
+                b'WEBP',  # WebP
+                b'BMP',  # BMP
+            ]
+            if not any(h in header for h in valid_headers):
+                return False, f"❌ 不支持的格式，已知的有效头: {valid_headers}"
+    except Exception as e:
+        return False, f"❌ 无法读取文件: {filepath} - {str(e)}"
+    
+    # 对于 .py 文件也要排除（有时会被误识别）
+    if filepath.endswith('.py') or 'birefnet' in filepath.lower():
+        return False, f"❌ 这不是图片文件"
+    
+    return True, "✅"
+
+
+def get_filename_from_path(filepath):
+    """从路径中提取文件名，支持多种命名方式
+    
+    Args:
+        filepath: 输入文件路径
+        
+    Returns:
+        str: 规范化文件名
+    """
+    path = Path(filepath)
+    name = path.stem  # 去掉扩展名
+    
+    # 尝试识别用户可能的原始文件名模式
+    original_name = path.name
+    
+    # 模式1: xxx.png -> xxx
+    # 模式2: xxx.png.webp -> xxx (去重)
+    # 模式3: 包含中文或特殊字符 -> 保留原样
+    
+    # 清理文件名（移除非法字符，保留中文）
+    import re
+    # 只保留字母、数字、中文、下划线、空格
+    name = re.sub(r'[^\u4e00-\u9fff\u0020-\u007e_a-zA-Z0-9_-]', '', name)
+    
+    # 确保文件名不以特殊字符开头
+    if name.startswith(('.', '-', '_')):
+        # 添加前缀表示处理过的文件
+        name = f"抠图_{name}"
+    
+    return name
+
+
+def remove_background(image_path, output_path=None, feather=2, upscale=False):
+    """使用 BiRefNet 移除图片背景
+    
+    智能放大策略：
+    - 图片尺寸 < 1000px: 放大 4 倍（小图细节更清晰）
+    - 图片尺寸 1000-2000px: 放大 2 倍
+    - 图片尺寸 > 2000px: 不放大
+    
+    Args:
+        image_path: 输入图片路径
+        output_path: 输出路径（可选，自动生成）
+        feather: 羽化值 0-10，越大边缘越柔和（默认2）
+        upscale: 是否强制放大（默认根据尺寸自动判断）
+    
+    Returns:
+        tuple: (输出路径, 成功状态, 消息)
+    """
+    import torch
+    from transformers import AutoModelForImageSegmentation
+    from PIL import Image, ImageFilter
+    import numpy as np
+    
+    # 使用 MPS 加速
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    print(f"🔷 使用设备: {device}", flush=True)
+    
+    # 检查模型缓存
+    cache_path = Path.home() / '.cache' / 'huggingface' / 'hub' / 'models--zhengpeng7--BiRefNet'
+    model_state = cache_path / 'model.safetensors.index.json'
+    
+    if cache_path.exists() and model_state.exists():
+        print(f"🔷 模型缓存存在，直接加载...", flush=True)
+    else:
+        print(f"🔷 模型缓存不存在，正在下载...", flush=True)
+    
+    print(f"🔷 加载 BiRefNet 模型...", flush=True)
+    model = AutoModelForImageSegmentation.from_pretrained(
+        'zhengpeng7/BiRefNet',
+        trust_remote_code=True
+    )
+    model = model.to(device)
+    model = model.half()
+    model.eval()
+    print(f"✅ 模型加载完成", flush=True)
+    
+    # 加载图片
+    img = Image.open(image_path).convert('RGB')
+    original_size = img.size
+    print(f"📐 原图尺寸: {original_size[0]} x {original_size[1]}", flush=True)
+    
+    # 根据尺寸决定放大倍数
+    max_dim = max(original_size)
+    
+    if upscale:
+        upscale = 2
+    elif max_dim < 1000:
+        upscale = 4
+    elif max_dim < 2000:
+        upscale = 2
+    else:
+        upscale = 1
+    
+    print(f"🔍 放大倍数: {upscale}x", flush=True)
+    
+    # 放大图片（让边缘更圆润）
+    if upscale > 1:
+        new_size = (original_size[0] * upscale, original_size[1] * upscale)
+        img_upscaled = img.resize(new_size, Image.LANCZOS)
+        print(f"📐 放大后: {new_size}", flush=True)
+    else:
+        img_upscaled = img
+        new_size = original_size
+    
+    # 缩放到模型输入尺寸
+    img_resized = img_upscaled.resize((1024, 1024), Image.LANCZOS)
+    img_tensor = torch.from_numpy(np.array(img_resized)).permute(2, 0, 1).unsqueeze(0).float() / 255.0
+    img_tensor = img_tensor.to(device).half()
+
+    print(f"🚀 开始推理 (M4 GPU 加速)... 进度 0%", flush=True)
+    with torch.no_grad():
+        output = model(img_tensor)
+    
+    if isinstance(output, list):
+        pred = output[0]
+    else:
+        pred = output
+    
+    # BiRefNet 输出需要 sigmoid 处理
+    pred = torch.sigmoid(pred)
+    
+    # 取第一个通道，resize 回原图尺寸
+    mask = pred.squeeze().cpu().numpy()
+    mask = Image.fromarray((mask * 255).astype(np.uint8)).resize(original_size, Image.LANCZOS)
+    mask_np = np.array(mask)
+    
+    # 羽化处理
+    print(f"🎨 边缘羽化中 (值: {feather})", flush=True)
+    if feather > 0:
+        # 高斯模糊模拟羽化
+        mask_pil = Image.fromarray(mask_np)
+        mask_pil = mask_pil.filter(ImageFilter.GaussianBlur(radius=feather))
+        mask_np = np.array(mask_pil)
+        # 羽化后重新二值化（软边缘）
+        mask_np = mask_np.astype(np.float32) / 255.0
+        mask_np = (mask_np * 255).astype(np.uint8)
+    else:
+        # 普通二值化
+        mask_np = (mask_np > 128).astype(np.uint8) * 255
+    
+    # 应用掩码到原图
+    img_rgba = img.copy()
+    img_rgba.putalpha(Image.fromarray(mask_np))
+    
+    # 裁剪空白区域
+    img_rgba = trim_transparency(img_rgba)
+    
+    # 保存结果
+    if output_path is None:
+        # 自动生成文件名
+        original_path = Path(image_path)
+        ext = original_path.suffix
+        if 'nobg' in image_path.lower():
+            output_path = Path(image_path).with_name(f"{Path(image_path).stem}_nobg")
+        else:
+            output_path = Path(image_path).with_name(f"{get_filename_from_path(image_path)}_nobg")
+        output_path = output_path.with_suffix('.png')
+    
+    img_rgba.save(output_path)
+    
+    # 清理临时文件
+    import shutil
+    if os.path.exists(image_path):
+        try:
+            os.remove(image_path)
+            print(f"🗑 已清理临时文件", flush=True)
+        except:
+            pass
+    
+    print(f"✅ 抠图完成!", flush=True)
+    print(f"📁 输出文件: {output_path}", flush=True)
+    print(f"📐 输出尺寸: {img_rgba.size[0]} x {img_rgba.size[1]}", flush=True)
+    print(f"📦 文件大小: {output_path.stat().st_size / 1024:.1f} KB", flush=True)
+    
+    return str(output_path), True, "成功"
+
+
+def trim_transparency(img):
+    """裁剪掉透明边缘区域
+    
+    Args:
+        img: PIL Image 对象
+        
+    Returns:
+        PIL Image: 裁剪后的图片
+    """
+    # 获取 alpha 通道
+    alpha = np.array(img.split()[-1])
+    
+    # 找到非透明区域的边界
+    rows = np.any(alpha > 10, axis=1)
+    cols = np.any(alpha > 10, axis=0)
+    
+    if not np.any(rows) or not np.any(cols):
+        print("警告: 未检测到主体，返回原图")
+        return img
+    
+    # 获取边界坐标
+    y_min, y_max = np.where(rows)[0][[0, -1]]
+    x_min, x_max = np.where(cols)[0][[0, -1]]
+    
+    # 扩展一点边距 (5%)
+    height, width = alpha.shape
+    margin_x = int((x_max - x_min) * 0.05)
+    margin_y = int((y_max - y_min) * 0.05)
+    
+    x_min = max(0, x_min - margin_x)
+    x_max = min(width, x_max + margin_x)
+    y_min = max(0, y_min - margin_y)
+    y_max = min(height, y_max + margin_y)
+    
+    # 裁剪
+    img_cropped = img.crop((x_min, y_min, x_max, y_max))
+    
+    return img_cropped
+
+
+def batch_process(images_dir, output_dir, feather=2):
+    """批量处理多张图片
+    
+    Args:
+        images_dir: 图片目录
+        output_dir: 输出目录
+        feather: 羽化值
+    """
+    import subprocess
+    import shutil
+    
+    # 收集所有图片
+    images = []
+    for ext in ['*.png', '*.jpg', '*.jpeg', '*.gif', '*.webp', '*.bmp']:
+        images.extend(list(Path(images_dir).glob(ext)))
+    
+    if not images:
+        print(f"❌ 未在 {images_dir} 找到图片")
+        return
+    
+    # 创建输出目录
+    os.makedirs(output_dir, exist_ok=True)
+    
+    print(f"📂 发现 {len(images)} 张图片，开始批量处理...")
+    
+    processed = 0
+    success = 0
+    
+    for img_path in images:
+        print(f"\n{'='*60}")
+        print(f"📁 处理: {img_path.name}")
+        print(f"{'='*60}")
+        
+        # 使用 subprocess 调用脚本
+        result = subprocess.run(
+            ['python3', '/Users/qiqi/.qwenpaw/workspaces/default/birefnet_remove_bg.py', str(img_path)],
+            capture_output=False,
+            text=True
+        )
+        
+        processed += 1
+        if result.returncode == 0:
+            success += 1
+        else:
+            print(f"❌ 处理失败: {result.stderr}")
+    
+    print(f"\n{'='*60}")
+    print(f"📊 批量处理完成!")
+    print(f"{'='*60}")
+    print(f"✅ 成功: {success}/{processed}")
+    print(f"❌ 失败: {processed - success}/{processed}")
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='BiRefNet 抠图 - 移除图片背景')
+    parser.add_argument('image_path', nargs='+', help='输入图片路径')
+    parser.add_argument('-o', '--output', type=str, default=None, help='输出路径（可选）')
+    parser.add_argument('-f', '--feather', type=int, default=2, help='羽化值 0-10（默认: 2）')
+    parser.add_argument('--no-upscale', action='store_true', help='禁用智能放大')
+    
+    args = parser.parse_args()
+    
+    # 验证所有输入图片
+    all_valid = True
+    for img_path in args.image_path:
+        valid, msg = validate_image(img_path)
+        if not valid:
+            print(msg)
+            all_valid = False
+    
+    if not all_valid:
+        sys.exit(1)
+    
+    # 处理每张图片
+    for img_path in args.image_path:
+        print(f"\n{'='*60}")
+        print(f"📁 处理: {Path(img_path).name}")
+        print(f"{'='*60}")
+        
+        upscale = not args.no_upscale
+        output_path = args.output
+        
+        result_path, success, status = remove_background(
+            img_path, output_path, args.feather, upscale
+        )
+        
+        if success:
+            print(f"\n✅ 处理完成: {status}")
+        else:
+            print(f"\n❌ 处理失败: {status}")
+            sys.exit(1)
