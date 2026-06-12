@@ -9,6 +9,8 @@ BiRefNet 抠图脚本 - 全面优化版
 ✅ 命令行参数说明
 ✅ 错误处理
 ✅ 批量处理支持
+✅ 模型复用（批量处理只加载一次）
+✅ --keep-region 区域保留功能
 """
 import os
 import sys
@@ -17,6 +19,11 @@ from pathlib import Path
 import numpy as np
 
 os.environ['HF_ENDPOINT'] = 'https://hf-mirror.com'
+
+# 全局模型实例（批量处理时复用）
+_model = None
+_device = None
+
 
 def validate_image(filepath):
     """验证图片文件
@@ -43,18 +50,19 @@ def validate_image(filepath):
     # 尝试打开图片
     try:
         with open(filepath, 'rb') as f:
-            # 检查文件头
-            header = f.read(8)
+            # 检查文件头 - 读取更多字节以覆盖JPEG的JFIF/EXIF标记位置
+            header = f.read(16)
+            # JPEG magic number: FF D8
+            if header[:2] == b'\xff\xd8':
+                return True, "✅"
             valid_headers = [
                 b'\x89PNG\r\n\x1a\n',  # PNG
-                b'JFIF',  # JPEG
-                b'\x86JF',  # JPEG (old)
                 b'GIF8',  # GIF
                 b'WEBP',  # WebP
                 b'BMP',  # BMP
             ]
             if not any(h in header for h in valid_headers):
-                return False, f"❌ 不支持的格式，已知的有效头: {valid_headers}"
+                return False, f"❌ 不支持的格式，已知的有效头: JPEG/PNG/GIF/WEBP/BMP"
     except Exception as e:
         return False, f"❌ 无法读取文件: {filepath} - {str(e)}"
     
@@ -77,13 +85,6 @@ def get_filename_from_path(filepath):
     path = Path(filepath)
     name = path.stem  # 去掉扩展名
     
-    # 尝试识别用户可能的原始文件名模式
-    original_name = path.name
-    
-    # 模式1: xxx.png -> xxx
-    # 模式2: xxx.png.webp -> xxx (去重)
-    # 模式3: 包含中文或特殊字符 -> 保留原样
-    
     # 清理文件名（移除非法字符，保留中文）
     import re
     # 只保留字母、数字、中文、下划线、空格
@@ -97,30 +98,23 @@ def get_filename_from_path(filepath):
     return name
 
 
-def remove_background(image_path, output_path=None, feather=2, upscale=False):
-    """使用 BiRefNet 移除图片背景
-    
-    智能放大策略：
-    - 图片尺寸 < 1000px: 放大 4 倍（小图细节更清晰）
-    - 图片尺寸 1000-2000px: 放大 2 倍
-    - 图片尺寸 > 2000px: 不放大
-    
-    Args:
-        image_path: 输入图片路径
-        output_path: 输出路径（可选，自动生成）
-        feather: 羽化值 0-10，越大边缘越柔和（默认2）
-        upscale: 是否强制放大（默认根据尺寸自动判断）
+def load_model():
+    """加载 BiRefNet 模型（全局复用）
     
     Returns:
-        tuple: (输出路径, 成功状态, 消息)
+        tuple: (model, device)
     """
+    global _model, _device
+    
+    if _model is not None:
+        return _model, _device
+    
     import torch
     from transformers import AutoModelForImageSegmentation
-    from PIL import Image, ImageFilter
-    import numpy as np
     
     # 使用 MPS 加速
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    _device = device
     print(f"🔷 使用设备: {device}", flush=True)
     
     # 检查模型缓存
@@ -141,6 +135,37 @@ def remove_background(image_path, output_path=None, feather=2, upscale=False):
     model = model.half()
     model.eval()
     print(f"✅ 模型加载完成", flush=True)
+    
+    _model = model
+    return model, device
+
+
+def remove_background(image_path, output_path=None, feather=2, upscale=False, 
+                      keep_region=None, model=None, device=None):
+    """使用 BiRefNet 移除图片背景
+    
+    智能放大策略：
+    - 图片尺寸 < 1000px: 放大 4 倍（小图细节更清晰）
+    - 图片尺寸 1000-2000px: 放大 2 倍
+    - 图片尺寸 > 2000px: 不放大
+    
+    Args:
+        image_path: 输入图片路径
+        output_path: 输出路径（可选，自动生成）
+        feather: 羽化值 0-10，越大边缘越柔和（默认2）
+        upscale: 是否强制放大（默认根据尺寸自动判断）
+        keep_region: 保留区域元组 (x, y, width, height) 或 None
+        model: 预加载的模型（可选，用于批量处理复用）
+        device: 设备（可选）
+    
+    Returns:
+        tuple: (输出路径, 成功状态, 消息)
+    """
+    from PIL import Image, ImageFilter
+    
+    # 如果没有传入模型，则加载（单图处理时）
+    if model is None or device is None:
+        model, device = load_model()
     
     # 加载图片
     img = Image.open(image_path).convert('RGB')
@@ -206,6 +231,15 @@ def remove_background(image_path, output_path=None, feather=2, upscale=False):
         # 普通二值化
         mask_np = (mask_np > 128).astype(np.uint8) * 255
     
+    # 应用 keep_region 掩码（保留指定区域）
+    if keep_region is not None:
+        x, y, w, h = keep_region
+        # 将区域坐标映射到 mask 尺寸
+        mask_np_region = np.zeros_like(mask_np)
+        mask_np_region[y:y+h, x:x+w] = 255
+        mask_np = np.maximum(mask_np, mask_np_region)
+        print(f"🎯 保留区域: ({x}, {y}, {w}, {h})", flush=True)
+    
     # 应用掩码到原图
     img_rgba = img.copy()
     img_rgba.putalpha(Image.fromarray(mask_np))
@@ -226,19 +260,10 @@ def remove_background(image_path, output_path=None, feather=2, upscale=False):
     
     img_rgba.save(output_path)
     
-    # 清理临时文件
-    import shutil
-    if os.path.exists(image_path):
-        try:
-            os.remove(image_path)
-            print(f"🗑 已清理临时文件", flush=True)
-        except:
-            pass
-    
     print(f"✅ 抠图完成!", flush=True)
     print(f"📁 输出文件: {output_path}", flush=True)
     print(f"📐 输出尺寸: {img_rgba.size[0]} x {img_rgba.size[1]}", flush=True)
-    print(f"📦 文件大小: {output_path.stat().st_size / 1024:.1f} KB", flush=True)
+    print(f"📦 文件大小: {os.path.getsize(output_path) / 1024:.1f} KB", flush=True)
     
     return str(output_path), True, "成功"
 
@@ -283,16 +308,17 @@ def trim_transparency(img):
     return img_cropped
 
 
-def batch_process(images_dir, output_dir, feather=2):
+def batch_process(images_dir, output_dir, feather=2, upscale=False, keep_region=None):
     """批量处理多张图片
     
     Args:
         images_dir: 图片目录
         output_dir: 输出目录
         feather: 羽化值
+        upscale: 是否放大
+        keep_region: 保留区域
     """
-    import subprocess
-    import shutil
+    import torch
     
     # 收集所有图片
     images = []
@@ -308,32 +334,41 @@ def batch_process(images_dir, output_dir, feather=2):
     
     print(f"📂 发现 {len(images)} 张图片，开始批量处理...")
     
+    # 预加载模型（只加载一次）
+    model, device = load_model()
+    
     processed = 0
     success = 0
     
-    for img_path in images:
+    for idx, img_path in enumerate(images, 1):
         print(f"\n{'='*60}")
-        print(f"📁 处理: {img_path.name}")
+        print(f"📁 处理 [{idx}/{len(images)}]: {img_path.name}")
         print(f"{'='*60}")
         
-        # 使用 subprocess 调用脚本
-        result = subprocess.run(
-            ['python3', '/Users/qiqi/.qwenpaw/workspaces/default/birefnet_remove_bg.py', str(img_path)],
-            capture_output=False,
-            text=True
-        )
-        
-        processed += 1
-        if result.returncode == 0:
-            success += 1
-        else:
-            print(f"❌ 处理失败: {result.stderr}")
+        try:
+            # 生成输出路径（带序号）
+            stem = get_filename_from_path(str(img_path))
+            output_path = Path(output_dir) / f"{stem}_nobg.png"
+            
+            # 直接调用本地函数，传入预加载的模型
+            result_path, ok, status = remove_background(
+                str(img_path), str(output_path), feather, upscale, 
+                keep_region, model, device
+            )
+            
+            if ok:
+                success += 1
+                print(f"✅ 处理成功: {result_path}")
+            else:
+                print(f"❌ 处理失败: {status}")
+        except Exception as e:
+            print(f"❌ 处理异常: {str(e)}")
     
     print(f"\n{'='*60}")
     print(f"📊 批量处理完成!")
     print(f"{'='*60}")
-    print(f"✅ 成功: {success}/{processed}")
-    print(f"❌ 失败: {processed - success}/{processed}")
+    print(f"✅ 成功: {success}/{len(images)}")
+    print(f"❌ 失败: {len(images) - success}/{len(images)}")
 
 
 if __name__ == '__main__':
@@ -342,8 +377,28 @@ if __name__ == '__main__':
     parser.add_argument('-o', '--output', type=str, default=None, help='输出路径（可选）')
     parser.add_argument('-f', '--feather', type=int, default=2, help='羽化值 0-10（默认: 2）')
     parser.add_argument('--no-upscale', action='store_true', help='禁用智能放大')
+    parser.add_argument('--keep-region', type=str, default=None, 
+                        help='保留区域，格式: x,y,width,height，例如: 0,0,180,150')
     
     args = parser.parse_args()
+    
+    # 解析 keep_region
+    keep_region = None
+    if args.keep_region:
+        try:
+            parts = args.keep_region.split(',')
+            if len(parts) == 4:
+                keep_region = tuple(int(p.strip()) for p in parts)
+                print(f"🎯 保留区域: {keep_region}")
+        except Exception as e:
+            print(f"❌ keep-region 格式错误: {e}")
+            print(f"   正确格式: x,y,width,height 例如: 0,0,180,150")
+            sys.exit(1)
+    
+    # 多图处理时自动生成序号输出
+    if len(args.image_path) > 1 and args.output:
+        # 用户传了单个 --output 但有多张图，自动用序号区分
+        print(f"📌 检测到 {len(args.image_path)} 张图片，自动生成序号输出名")
     
     # 验证所有输入图片
     all_valid = True
@@ -356,17 +411,32 @@ if __name__ == '__main__':
     if not all_valid:
         sys.exit(1)
     
+    # 预加载模型（批量处理时复用）
+    model = None
+    device = None
+    if len(args.image_path) > 1:
+        print(f"🔷 批量处理，预加载模型...")
+        model, device = load_model()
+    
     # 处理每张图片
-    for img_path in args.image_path:
+    for idx, img_path in enumerate(args.image_path, 1):
         print(f"\n{'='*60}")
-        print(f"📁 处理: {Path(img_path).name}")
+        print(f"📁 处理 [{idx}/{len(args.image_path)}]: {Path(img_path).name}")
         print(f"{'='*60}")
         
         upscale = not args.no_upscale
-        output_path = args.output
+        
+        # 多图时自动生成带序号的输出路径
+        if len(args.image_path) > 1:
+            stem = get_filename_from_path(img_path)
+            output_path = Path(img_path).parent / f"{stem}_nobg.png"
+        elif args.output:
+            output_path = args.output
+        else:
+            output_path = None
         
         result_path, success, status = remove_background(
-            img_path, output_path, args.feather, upscale
+            img_path, output_path, args.feather, upscale, keep_region, model, device
         )
         
         if success:
